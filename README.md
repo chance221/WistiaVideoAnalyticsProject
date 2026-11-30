@@ -3,7 +3,22 @@
 # Wistia Video Analytics Pipeline — Architecture & Design Notes
 
 ## Overview
-The goal of this Medallion data pipeline is to ingest Wistia Video Analytics API data through an automated batch workflow, validate and quarantine malformed payloads, and transform the data into Apache Iceberg tables (SCD Type 1) to uncover insights into viewer engagement across videos.
+The goal of this Medallion data pipeline is to ingest Wistia Video Analytics API data through an automated batch workflow, validate and quarantine malformed payloads, and transform the data into Apache Iceberg tables (SCD Type 1) to uncover insights into viewer engagement across videos. 
+
+Wistia provides data using a API calls that allow access to the requested video data for up to two years. Because we wanted accurate up to date data without the additional overhead of streaming a simple AWS Lambda job was coupled with Amazon Event Bridge to set up to pull the data hourly using an API key stored in the secrets manager. The alternative of a webhook would have worked a little better so we can just set up an ingestion endpoint but periodice API calls work just as well, if the data grows we can always schedule the API pull to occur more frequently to reduce the size of the payload. The lambda job runs daily, but with the size of the data it would be inefficient to run the silver and gold transform layers at the same cadence and so silver and gold transforms were set up to run weekly. This was also created using event bridge and easily can be updated in AWS if more frequent runs are required. 
+
+The api call itself implemnts web scraping best practices when it comes to pagination and retries. You never want to overload requests with the maximum number of results, and not attempt retries for temperory errors. With this in mind the calls implement exponential backoff with full jitter, that will automatically retry the process within lambdas execution time to ensure the process can complete and write to logs if a failure does occur. In the event of a failure a message is sent to an SNS topic which emails the subscribed recipient notifying them of the failure URL and the failure reason.   
+
+If the call succeeds the body of the message is stored in the S3 bronze bucket for later processing in its original json format. All messages validated using Pydantic to ensure all required properties are available for pipeline processing before creating a spark session. Alternatives to Pydantic include attrs and cattrs which use class decorators instead of requiring you to inherit a BaseModel (which can clash with some field names conventions). If an issue with any data in the message body that causes an error the record is quarentined and stored in a SQS queue.
+
+Because this is fully unstructured json data I felt the storage format would be perfect for Iceberg which allows SQL syntax to write queries against the data. The bronze layer is a data lake using .json while the silver and gold layers are in Iceberg tables in a S3 bucket. That along with snapshots that get produced along with faster partition reads made this the bestter choice thatn sticking with just the .parquet file. Data Lake was considered but this is wholly a choice for databricks users , while Apache Iceberg is much more flexible when it comes to schema updates. 
+
+The gold layer is queried by Streamlit to provide robust visualizations (screenshot at end of Readme) used to help marketing understand which videos performed better and when. Streamlit was selected due to its amazing ability to create roubust visualizations as a web application, and doesn't require any additional licensing for use. It also is able to dynamically update based on filters selected by the users, and created using pure python (with PyIceberg). All other alternatives either had  an issue with connecting to S3 Visulizations, or has additional costs. 
+
+No secrets are kept in the repository. A CI/CD pipeline was created to manage the repository and provide a gated production envrionment that pushes all the recorded changes to AWS via python wheel, where file referencing is always predictible and the modern, efficient and secure way to push packaged Pyspark jobs with multiple dependencies to AWS Glue. 
+
+
+
 
 ---
 
@@ -57,3 +72,39 @@ To achieve **both cost efficiency and isolated stage replayability**, [`scripts/
 * `--STAGE all` *(default for weekly scheduled runs)*: Executes **Bronze → Silver → Gold** inside a **single warm Spark session**, passing validated Silver records directly into Gold and cutting AWS Glue DPU startup costs in half.
 * `--STAGE silver`: Runs **only Bronze → Silver** (Pydantic validation, S3 Silver Quarantine routing, and Silver Iceberg SCD Type 1 upserts).
 * `--STAGE gold`: Runs **only Silver → Gold**, reading directly from the existing `wistia_silver_<env>` Iceberg tables via [`read_silver_table_records`](scripts/gold/silver_to_gold.py) and upserting `dim_media`, `dim_visitor`, and `fact_media_engagement` (+ Gold Quarantine routing) without re-scanning raw Bronze JSON files in S3.
+
+---
+
+## Running the Streamlit Analytics Dashboard
+
+The Streamlit dashboard ([`dashboard/app.py`](dashboard/app.py) & [`dashboard/data_loader.py`](dashboard/data_loader.py)) connects directly to the Gold Apache Iceberg tables (`dim_media`, `dim_visitor`, `fact_media_engagement`) in S3 (`s3://wistia-pipeline-project/<env>/gold/`).
+
+Run the dashboard from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run dashboard/app.py
+```
+
+Then open **`http://localhost:8501`** in your browser. Use the sidebar controls to switch between **`prod`** and **`dev`** environments, filter by **Channel** (`Facebook`, `YouTube`), filter by **Video Title**, or adjust the **Date Range**.
+
+
+---
+
+## Streamlit Visualizations
+</br>
+</br>
+
+### Video & Channel Performance Comparison
+![Architecture Diagram](images/Streamlit1.jpg)
+</br>
+</br>
+
+### Daily Engagement Trends Over Time
+![Architecture Diagram](images/Streamlit2.jpg)
+</br>
+</br>
+
+
+### Visitor Demographics & Technology Breakdown
+![Architecture Diagram](images/Streamlit3.jpg)
+
